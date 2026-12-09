@@ -399,6 +399,7 @@
   /* Left: Dual-Mode Directional Pad (Virtual Joystick OR Big Discrete D-Pad) */
   .lr-dpad-zone {
     position: relative;
+    z-index: 14;
     width: 164px;
     height: 164px;
     flex-shrink: 0;
@@ -411,10 +412,17 @@
     align-items: center;
     justify-content: center;
     cursor: pointer;
+    will-change: transform;
+    transition: transform 0.14s cubic-bezier(0.22, 1, 0.36, 1), border-color 0.1s ease, box-shadow 0.1s ease;
   }
   .lr-dpad-zone.is-active {
     border-color: rgba(245, 184, 61, 0.65);
     box-shadow: inset 0 4px 16px rgba(0, 0, 0, 0.72), 0 0 18px rgba(245, 184, 61, 0.24);
+  }
+  .lr-dpad-zone.is-floating {
+    transition: border-color 0.08s ease, box-shadow 0.08s ease;
+    border-color: rgba(34, 211, 238, 0.8);
+    box-shadow: inset 0 4px 16px rgba(0, 0, 0, 0.72), 0 0 22px rgba(34, 211, 238, 0.34);
   }
 
   /* Mode 1: Virtual Thumbstick (Default) */
@@ -979,6 +987,7 @@
       justify-content: center;
       align-items: center;
       gap: 8px;
+      touch-action: none;
     }
     .lr-stage-wrap {
       height: calc(100dvh - 50px);
@@ -3628,26 +3637,50 @@
     }
   }
 
-  // Left Control Engine: 8-Way Smart Intent + Hysteresis + Floating Origin + Zero-Stuck Safety
+  // Left Control Engine: 8-Way Smart Intent + Expanded Landscape Proximity Capture + Dynamic Floating Stick
+  const lrMain = document.querySelector('.lr-main');
   let padPointerId = null;
+  let padCaptureEl = null;
   let padOriginX = 0;
   let padOriginY = 0;
+  let padRestCenterX = 0;
+  let padRestCenterY = 0;
+  let padMaxR = 46;
+  let padFloatX = 0;
+  let padFloatY = 0;
   let lastDirSig = '';
 
+  function isLandscapeHandheld() {
+    return window.innerWidth > window.innerHeight && window.innerHeight <= 560;
+  }
+
+  function setPadFloat(fx, fy, floating) {
+    padFloatX = fx;
+    padFloatY = fy;
+    dpadZone.classList.toggle('is-floating', floating);
+    dpadZone.style.transform = (fx !== 0 || fy !== 0)
+      ? `translate3d(${fx.toFixed(1)}px, ${fy.toFixed(1)}px, 0)`
+      : '';
+  }
+
   function clearTouchDir() {
+    if (padCaptureEl && padPointerId !== null) {
+      try { padCaptureEl.releasePointerCapture(padPointerId); } catch {}
+    }
     padPointerId = null;
+    padCaptureEl = null;
     touchDir.left = touchDir.right = touchDir.up = touchDir.down = touchDir.downStrong = false;
     lastDirSig = '';
+    setPadFloat(0, 0, false);
     syncDpadVisuals(0, 0, false);
   }
 
   function updatePadFromPoint(clientX, clientY) {
-    const r = dpadZone.getBoundingClientRect();
-    const maxR = Math.max(38, r.width * 0.30);
+    const maxR = padMaxR || 46;
 
-    // In Joystick mode, allow gentle floating origin near initial tap; in D-Pad mode use fixed center
-    const cx = leftControlMode === 'joy' ? padOriginX : (r.left + r.width / 2);
-    const cy = leftControlMode === 'joy' ? padOriginY : (r.top + r.height / 2);
+    // In Joystick mode, use dynamic/floating origin; in D-Pad mode use resting cross center
+    const cx = leftControlMode === 'joy' ? padOriginX : padRestCenterX;
+    const cy = leftControlMode === 'joy' ? padOriginY : padRestCenterY;
 
     const dx = clientX - cx;
     const dy = clientY - cy;
@@ -3690,48 +3723,114 @@
     syncDpadVisuals(kx, ky, true);
   }
 
-  dpadZone.addEventListener('pointerdown', (e) => {
+  function startPadPointer(e, fromExpandedZone, captureTarget) {
+    if (padPointerId !== null) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
     e.preventDefault();
     SFX.unlock();
     if (mode === 'title') startGameFromOverlay();
-    padPointerId = e.pointerId;
-    try { dpadZone.setPointerCapture(e.pointerId); } catch {}
 
+    padPointerId = e.pointerId;
+    padCaptureEl = captureTarget;
+    try { captureTarget.setPointerCapture(e.pointerId); } catch {}
+
+    // Measure true resting center BEFORE applying any floating offset
     const r = dpadZone.getBoundingClientRect();
-    const centerX = r.left + r.width / 2;
-    const centerY = r.top + r.height / 2;
+    const restCx = r.left + r.width / 2 - padFloatX;
+    const restCy = r.top + r.height / 2 - padFloatY;
+    const radius = Math.max(48, r.width / 2);
+    padRestCenterX = restCx;
+    padRestCenterY = restCy;
+    padMaxR = Math.max(38, r.width * 0.30);
+
     if (leftControlMode === 'joy') {
-      // Gentle floating origin (clamped close to center so edge taps still push strongly right away!)
-      const offX = e.clientX - centerX;
-      const offY = e.clientY - centerY;
+      const offX = e.clientX - restCx;
+      const offY = e.clientY - restCy;
       const offD = Math.hypot(offX, offY);
-      if (offD < 22) {
+      if (fromExpandedZone || offD > radius * 0.92) {
+        // Dynamic floating thumbstick: glide joystick smoothly to where thumb landed in the surrounding area!
+        const mainR = lrMain ? lrMain.getBoundingClientRect() : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight, width: window.innerWidth };
+        const margin = Math.min(radius * 0.68, 46);
+        const minCx = mainR.left + margin;
+        const maxCx = Math.min(mainR.left + mainR.width * 0.44, mainR.right - margin);
+        const minCy = mainR.top + margin;
+        const maxCy = mainR.bottom - margin;
+        const targetCx = Math.max(minCx, Math.min(maxCx, e.clientX));
+        const targetCy = Math.max(minCy, Math.min(maxCy, e.clientY));
+        padOriginX = targetCx;
+        padOriginY = targetCy;
+        setPadFloat(targetCx - restCx, targetCy - restCy, true);
+      } else if (offD < 22) {
         padOriginX = e.clientX;
         padOriginY = e.clientY;
+        setPadFloat(0, 0, false);
       } else {
-        padOriginX = centerX;
-        padOriginY = centerY;
+        padOriginX = restCx;
+        padOriginY = restCy;
+        setPadFloat(0, 0, false);
       }
     } else {
-      padOriginX = centerX;
-      padOriginY = centerY;
+      padOriginX = restCx;
+      padOriginY = restCy;
+      setPadFloat(0, 0, false);
     }
     updatePadFromPoint(e.clientX, e.clientY);
+  }
+
+  dpadZone.addEventListener('pointerdown', (e) => {
+    startPadPointer(e, false, dpadZone);
   });
 
-  dpadZone.addEventListener('pointermove', (e) => {
+  // Expanded Left Proximity Capture Zone (Full left thumb region in landscape + generous halo in portrait)
+  if (lrMain) {
+    lrMain.addEventListener('pointerdown', (e) => {
+      if (padPointerId !== null) return;
+      if (!stageModal.classList.contains('hidden')) return;
+      if (mode !== 'playing' && mode !== 'title') return;
+      if (e.target.closest('button, .lr-overlay, .lr-modal-backdrop, .lr-dig-zone, .lr-deck-bar, .lr-hud, #dpadZone')) return;
+      if (controlDeck.classList.contains('deck-hidden')) return;
+
+      const r = dpadZone.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) return;
+
+      if (isLandscapeHandheld()) {
+        // Landscape handheld: auto-sense touches anywhere in the left ~38% thumb area (above, below, left & beside the stick!)
+        const mainR = lrMain.getBoundingClientRect();
+        const captureRight = Math.min(mainR.left + mainR.width * 0.42, Math.max(r.right + 68, mainR.left + mainR.width * 0.36));
+        if (e.clientX >= mainR.left - 8 && e.clientX <= captureRight && e.clientY >= mainR.top && e.clientY <= mainR.bottom) {
+          startPadPointer(e, true, lrMain);
+        }
+      } else {
+        // Portrait / tablet: generous proximity pickup in left half of control deck or surrounding halo
+        const deckR = controlDeck.getBoundingClientRect();
+        const inDeckLeft = (
+          e.clientX >= deckR.left &&
+          e.clientX <= deckR.left + deckR.width * 0.54 &&
+          e.clientY >= deckR.top - 14 &&
+          e.clientY <= deckR.bottom + 12
+        );
+        const dist = Math.hypot(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2));
+        if (inDeckLeft || dist <= r.width * 0.85) {
+          startPadPointer(e, true, lrMain);
+        }
+      }
+    }, { passive: false });
+  }
+
+  window.addEventListener('pointermove', (e) => {
     if (e.pointerId !== padPointerId) return;
     e.preventDefault();
     updatePadFromPoint(e.clientX, e.clientY);
-  });
+  }, { passive: false });
 
   function releasePad(e) {
     if (e.pointerId !== padPointerId) return;
     clearTouchDir();
   }
-  dpadZone.addEventListener('pointerup', releasePad);
-  dpadZone.addEventListener('pointercancel', releasePad);
+  window.addEventListener('pointerup', releasePad);
+  window.addEventListener('pointercancel', releasePad);
   dpadZone.addEventListener('lostpointercapture', releasePad);
+  if (lrMain) lrMain.addEventListener('lostpointercapture', releasePad);
 
   // Prevent stuck touch/keys on tab switch or window blur
   window.addEventListener('blur', () => {
